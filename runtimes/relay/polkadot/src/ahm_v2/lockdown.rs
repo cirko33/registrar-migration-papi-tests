@@ -157,10 +157,10 @@ pub fn call_allowed_status(call: &RuntimeCall) -> (bool, bool) {
 		Hrmp(..) => (OFF, OFF),
 		ParasSlashing(..) => (OFF, OFF),
 		OnDemand(..) => (OFF, OFF),
-		// TODO(ahm-v2): the registrar moves to the Coretime chain. Paras reach it through
-		// `RegistrarRelay::relay_request`, which joins this list closed (before and) during
-		// the migration and open after.
+		// The registrar moves to the Coretime chain, which drives this chain through
+		// `RegistrarRelay`.
 		Registrar(..) => (OFF, OFF),
+		RegistrarRelay(..) => (OFF, ON),
 		Slots(..) => (OFF, OFF),
 		Auctions(..) => (OFF, OFF),
 		Crowdloan(..) => (OFF, OFF),

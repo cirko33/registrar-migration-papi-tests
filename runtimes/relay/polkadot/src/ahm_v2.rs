@@ -25,18 +25,31 @@ pub mod lockdown;
 use crate::{
 	xcm_config::{CoretimeLocation, XcmRouter},
 	AccountId, BrokerId, BrokerPalletId, CrowdloanId, DelegatedStakingPalletId, OnDemandPalletId,
-	PoolsPalletId, ProxyType, Runtime, RuntimeEvent, Timestamp, TransparentProxyType,
-	TreasuryPalletId,
+	Paras, ParasUnsignedPriority, PoolsPalletId, ProxyType, Registrar, RegistrarRelay, Runtime,
+	RuntimeEvent, RuntimeOrigin, Timestamp, TransparentProxyType, TreasuryPalletId,
 };
+use alloc::{vec, vec::Vec};
+use codec::Encode;
 use frame_support::{
 	parameter_types,
-	traits::{Contains, Equals},
+	storage::with_storage_layer,
+	traits::{ConstU32, Contains, EnsureOrigin, Equals},
 };
 use frame_system::EnsureRoot;
 use migrator_types::PortableProxyType;
 use pallet_xcm::EnsureXcm;
-use polkadot_runtime_constants::{currency::UNITS, system_parachain::ASSET_HUB_ID};
-use sp_runtime::traits::AccountIdConversion;
+use polkadot_primitives::{
+	HeadData, Id as ParaId, ValidationCode, MAX_CODE_SIZE, MAX_HEAD_DATA_SIZE, MIN_CODE_SIZE,
+};
+use polkadot_runtime_constants::{currency::UNITS, system_parachain::ASSET_HUB_ID, time::DAYS};
+use registrar_primitives::MessageToPara;
+use registrar_primitives_v02::ParachainRegistrar as ReleasedRegistrar;
+use runtime_parachains::{
+	configuration, origin as parachains_origin,
+	paras::{FutureCodeHash, ParaLifecycle, UpgradeRestrictionSignal, UpgradeStrategy},
+};
+use sp_runtime::{traits::AccountIdConversion, DispatchResult};
+use xcm::prelude::*;
 
 parameter_types! {
 	pub const AhParaId: u32 = ASSET_HUB_ID;
@@ -73,8 +86,151 @@ impl pallet_rc2_migrator::Config for Runtime {
 	type IntraMigrationCalls = lockdown::CallsEnabledDuringMigration;
 	type PostMigrationCalls = lockdown::CallsEnabledAfterMigration;
 	type SweptAccounts = SweptAccounts;
-	// TODO(ahm-v2): `RegistrarRelay::note_migrated_awaiting_first_head` once it is in the runtime.
-	type NoteAwaitingFirstHead = ();
+	type NoteAwaitingFirstHead = NoteAwaitingFirstHead;
+}
+
+pub struct NoteAwaitingFirstHead;
+impl pallet_rc2_migrator::registrar::NoteAwaitingFirstHead for NoteAwaitingFirstHead {
+	fn note(para_id: u32) {
+		RegistrarRelay::note_migrated_awaiting_first_head(para_id)
+	}
+}
+
+/// `RegistrarPara::receive` on the Coretime chain, as this chain encodes it. The index is the one
+/// `RegistrarPara` has in the Coretime chain's `construct_runtime!`.
+#[derive(Encode)]
+enum CoretimeRuntimeCall {
+	#[codec(index = 60)]
+	RegistrarPara(RegistrarParaCall),
+}
+
+#[derive(Encode)]
+enum RegistrarParaCall {
+	#[codec(index = 0)]
+	Receive(MessageToPara),
+}
+
+/// Sends registrar reports to the Coretime chain, where they land as Root.
+pub struct SendRegistrarToCoretime;
+impl pallet_registrar_relay::SendToPara for SendRegistrarToCoretime {
+	fn send(message: MessageToPara) -> Result<(), ()> {
+		let call = CoretimeRuntimeCall::RegistrarPara(RegistrarParaCall::Receive(message)).encode();
+		let program = Xcm(vec![
+			UnpaidExecution { weight_limit: Unlimited, check_origin: None },
+			Transact {
+				origin_kind: OriginKind::Superuser,
+				fallback_max_weight: None,
+				call: call.into(),
+			},
+		]);
+		send_xcm::<XcmRouter>(CoretimeLocation::get(), program).map(|_| ()).map_err(|_| ())
+	}
+}
+
+/// The Coretime chain, sending as `OriginKind::Native`.
+pub struct EnsureCoretime;
+impl EnsureOrigin<RuntimeOrigin> for EnsureCoretime {
+	type Success = ();
+
+	fn try_origin(o: RuntimeOrigin) -> Result<Self::Success, RuntimeOrigin> {
+		match <RuntimeOrigin as Into<Result<parachains_origin::Origin, RuntimeOrigin>>>::into(
+			o.clone(),
+		) {
+			Ok(parachains_origin::Origin::Parachain(id)) if id == BrokerId::get().into() => Ok(()),
+			_ => Err(o),
+		}
+	}
+
+	#[cfg(feature = "runtime-benchmarks")]
+	fn try_successful_origin() -> Result<RuntimeOrigin, ()> {
+		Ok(parachains_origin::Origin::Parachain(BrokerId::get().into()).into())
+	}
+}
+
+/// `paras_registrar`, as `pallet-registrar-relay` drives it.
+///
+/// The released `polkadot-runtime-common` has only the first three functions. The rest follows
+/// polkadot-sdk PR 13919.
+pub struct RelayRegistrar;
+impl registrar_primitives::ParachainRegistrar for RelayRegistrar {
+	type AccountId = AccountId;
+
+	fn check_onboarding(head_len: u32, code_len: u32) -> Result<(), ()> {
+		<Registrar as ReleasedRegistrar>::check_onboarding(head_len, code_len)
+	}
+
+	fn is_registered(para_id: u32) -> bool {
+		<Registrar as ReleasedRegistrar>::is_registered(para_id)
+	}
+
+	fn register(
+		manager: AccountId,
+		para_id: u32,
+		genesis_head: Vec<u8>,
+		validation_code: Vec<u8>,
+	) -> DispatchResult {
+		<Registrar as ReleasedRegistrar>::register(manager, para_id, genesis_head, validation_code)
+	}
+
+	fn deregister(para_id: u32) -> DispatchResult {
+		let id = ParaId::from(para_id);
+		with_storage_layer(|| {
+			// A retry after a lost answer: cleanup is already scheduled.
+			if matches!(
+				Paras::lifecycle(id),
+				Some(ParaLifecycle::OffboardingParathread | ParaLifecycle::OffboardingParachain)
+			) {
+				return Ok(());
+			}
+			<Registrar as polkadot_runtime_common::traits::Registrar>::deregister(id)
+		})
+	}
+
+	fn check_head_data(head_len: u32) -> Result<(), ()> {
+		let max = configuration::ActiveConfig::<Runtime>::get().max_head_data_size;
+		if head_len <= max {
+			Ok(())
+		} else {
+			Err(())
+		}
+	}
+
+	fn set_current_head(para_id: u32, head: Vec<u8>) {
+		runtime_parachains::set_current_head::<Runtime>(ParaId::from(para_id), HeadData(head));
+	}
+
+	fn check_code_upgrade(para_id: u32, code_len: u32) -> Result<(), ()> {
+		let id = ParaId::from(para_id);
+		let max = configuration::ActiveConfig::<Runtime>::get().max_code_size;
+		// `paras::can_upgrade_validation_code`, which the released crate keeps private.
+		let can_upgrade = FutureCodeHash::<Runtime>::get(id).is_none() &&
+			UpgradeRestrictionSignal::<Runtime>::get(id).is_none();
+		if !Paras::is_valid_para(id) || !can_upgrade || code_len > max || code_len < MIN_CODE_SIZE {
+			return Err(());
+		}
+		Ok(())
+	}
+
+	fn schedule_code_upgrade(para_id: u32, validation_code: Vec<u8>) -> DispatchResult {
+		runtime_parachains::schedule_code_upgrade::<Runtime>(
+			ParaId::from(para_id),
+			ValidationCode(validation_code),
+			UpgradeStrategy::ApplyAtExpectedBlock,
+		)
+	}
+}
+
+impl pallet_registrar_relay::Config for Runtime {
+	type RuntimeEvent = RuntimeEvent;
+	type ParaOrigin = EnsureCoretime;
+	type SendToPara = SendRegistrarToCoretime;
+	type Registrar = RelayRegistrar;
+	type MaxHeadDataSize = ConstU32<MAX_HEAD_DATA_SIZE>;
+	type MaxCodeSize = ConstU32<MAX_CODE_SIZE>;
+	type MaxPendingRegistrations = ConstU32<128>;
+	type CodeUpgradeValidPeriod = ConstU32<DAYS>;
+	type UnsignedPriority = ParasUnsignedPriority;
+	type WeightInfo = pallet_registrar_relay::weights::SubstrateWeight<Runtime>;
 }
 
 /// Which proxy permissions travel to the Coretime chain. The others have no meaning there, so

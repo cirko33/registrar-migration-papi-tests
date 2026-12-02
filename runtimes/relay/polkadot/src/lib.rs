@@ -1230,7 +1230,10 @@ impl parachains_paras::Config for Runtime {
 	type UnsignedPriority = ParasUnsignedPriority;
 	type QueueFootprinter = ParaInclusion;
 	type NextSessionRotation = Babe;
+	#[cfg(not(all(feature = "ahm-v2", not(feature = "on-chain-release-build"))))]
 	type OnNewHead = Registrar;
+	#[cfg(all(feature = "ahm-v2", not(feature = "on-chain-release-build")))]
+	type OnNewHead = (Registrar, RegistrarRelay);
 	type AssignCoretime = ParaScheduler;
 	type Fungible = Balances;
 	// Per day the cooldown is removed earlier, it should cost 5000.
@@ -1866,6 +1869,10 @@ construct_runtime! {
 		// `on_initialize` has to see the block's inbound messages.
 		#[cfg(all(feature = "ahm-v2", not(feature = "on-chain-release-build")))]
 		Rc2Migrator: pallet_rc2_migrator = 254,
+		// Opens once the migration is done (`ahm_v2/lockdown.rs`). The Coretime chain encodes
+		// calls to it by this index (`RelayRuntimeCall` in its `ahm_v2.rs`).
+		#[cfg(all(feature = "ahm-v2", not(feature = "on-chain-release-build")))]
+		RegistrarRelay: pallet_registrar_relay = 75,
 	}
 }
 
