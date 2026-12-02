@@ -22,8 +22,23 @@
 
 pub mod lockdown;
 
-use crate::{xcm_config::XcmRouter, AccountId, Balances, Runtime, RuntimeEvent, RuntimeHoldReason};
-use frame_system::EnsureRoot;
+use crate::{
+	xcm_config::XcmRouter, AccountId, Balance, Balances, RegistrarPara, Runtime, RuntimeEvent,
+	RuntimeHoldReason, UNITS,
+};
+use alloc::vec;
+use codec::Encode;
+use cumulus_primitives_core::AbridgedHostConfiguration;
+use frame_support::{
+	parameter_types,
+	traits::{
+		fungible::HoldConsideration, ConstU128, ConstU32, ConstantStoragePrice, Get,
+		LinearStoragePrice,
+	},
+};
+use frame_system::{EnsureNever, EnsureRoot};
+use registrar_primitives::MessageToRelay;
+use xcm::prelude::*;
 
 impl pallet_ct_migrator::Config for Runtime {
 	type RuntimeEvent = RuntimeEvent;
@@ -34,8 +49,85 @@ impl pallet_ct_migrator::Config for Runtime {
 	type PreMigrationCalls = lockdown::CallsEnabledBeforeMigration;
 	type IntraMigrationCalls = lockdown::CallsEnabledDuringMigration;
 	type PostMigrationCalls = frame_support::traits::Everything;
-	// TODO(ahm-v2): `RegistrarPara` once it is in the runtime. Until then every para is parked.
-	type Registrar = ();
+	type Registrar = RegistrarPara;
+}
+
+/// `RegistrarRelay::receive` on the relay chain, as this chain encodes it. The index is the one
+/// `RegistrarRelay` has in the relay chain's `construct_runtime!`.
+#[derive(Encode)]
+enum RelayRuntimeCall {
+	#[codec(index = 75)]
+	RegistrarRelay(RegistrarRelayCall),
+}
+
+#[derive(Encode)]
+enum RegistrarRelayCall {
+	#[codec(index = 0)]
+	Receive(MessageToRelay<AccountId>),
+}
+
+/// Sends registrar requests to the relay chain, where they land as this parachain's origin.
+pub struct SendRegistrarToRelay;
+impl pallet_registrar_para::SendToRelay for SendRegistrarToRelay {
+	type AccountId = AccountId;
+
+	fn send(message: MessageToRelay<AccountId>) -> Result<(), ()> {
+		let call = RelayRuntimeCall::RegistrarRelay(RegistrarRelayCall::Receive(message)).encode();
+		let program = Xcm(vec![
+			UnpaidExecution { weight_limit: Unlimited, check_origin: None },
+			Transact {
+				origin_kind: OriginKind::Native,
+				fallback_max_weight: None,
+				call: call.into(),
+			},
+		]);
+		send_xcm::<XcmRouter>(Location::parent(), program).map(|_| ()).map_err(|_| ())
+	}
+}
+
+/// The relay chain's size limits, as the last relay state proof carried them.
+pub struct RelayHostConfiguration;
+impl Get<Option<AbridgedHostConfiguration>> for RelayHostConfiguration {
+	fn get() -> Option<AbridgedHostConfiguration> {
+		cumulus_pallet_parachain_system::HostConfiguration::<Runtime>::get()
+	}
+}
+
+parameter_types! {
+	// TODO(ahm-v2): placeholder prices, the relay chain's `ParaDeposit` and `ParaDataByteDeposit`.
+	pub const ParaIdDeposit: Balance = 100 * UNITS;
+	pub const ParaDataByteDeposit: Balance = UNITS / 1_000;
+	pub const ReservationHoldReason: RuntimeHoldReason =
+		RuntimeHoldReason::RegistrarPara(pallet_registrar_para::HoldReason::ParaIdReservation);
+	pub const RegistrationHoldReason: RuntimeHoldReason =
+		RuntimeHoldReason::RegistrarPara(pallet_registrar_para::HoldReason::Registration);
+}
+
+impl pallet_registrar_para::Config for Runtime {
+	type ReservationConsideration = HoldConsideration<
+		AccountId,
+		Balances,
+		ReservationHoldReason,
+		ConstantStoragePrice<ParaIdDeposit, Balance>,
+	>;
+	type RegistrationConsideration = HoldConsideration<
+		AccountId,
+		Balances,
+		RegistrationHoldReason,
+		LinearStoragePrice<ConstU128<0>, ParaDataByteDeposit, Balance>,
+	>;
+	type SendToRelay = SendRegistrarToRelay;
+	// The relay chain answers as `Superuser`, which lands here as Root.
+	type RelayOrigin = EnsureRoot<AccountId>;
+	type ParachainOrigin = EnsureNever<u32>;
+	type ForceOrigin = EnsureRoot<AccountId>;
+	type FirstPublicParaId = ConstU32<2000>;
+	type MinCodeSize = ConstU32<9>;
+	type HostConfiguration = RelayHostConfiguration;
+	// In relay chain blocks.
+	type PendingDeadline = ConstU32<600>;
+	type BlockNumberProvider = cumulus_pallet_parachain_system::RelaychainDataProvider<Runtime>;
+	type WeightInfo = pallet_registrar_para::weights::SubstrateWeight<Runtime>;
 }
 
 #[cfg(test)]

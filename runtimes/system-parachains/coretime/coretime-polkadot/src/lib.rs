@@ -746,8 +746,11 @@ construct_runtime!(
 		// AHM v2 migrator.
 		#[cfg(all(feature = "ahm-v2", not(feature = "on-chain-release-build")))]
 		CtMigrator: pallet_ct_migrator = 255,
-		// TODO(ahm-v2): `RegistrarPara` and `HrmpPara` go here, closed until the migration is done
-		// (`ahm_v2/lockdown.rs`).
+		// Closed until the migration is done (`ahm_v2/lockdown.rs`). The relay chain encodes
+		// calls to it by this index (`CoretimeRuntimeCall` in its `ahm_v2.rs`).
+		#[cfg(all(feature = "ahm-v2", not(feature = "on-chain-release-build")))]
+		RegistrarPara: pallet_registrar_para = 60,
+		// TODO(ahm-v2): `HrmpPara` goes here too.
 	}
 );
 

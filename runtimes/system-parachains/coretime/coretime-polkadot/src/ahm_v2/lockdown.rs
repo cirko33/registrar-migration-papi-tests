@@ -74,7 +74,9 @@ pub fn call_allowed_status(call: &RuntimeCall) -> (bool, bool) {
 		Broker(..) => (ON, ON),
 		CtMigrator(..) => (ON, ON),
 
-		// TODO(ahm-v2): `RegistrarPara` and `HrmpPara` join as `(OFF, OFF)`.
+		// The registrar opens once the paras have arrived.
+		// TODO(ahm-v2): `HrmpPara` joins as `(OFF, OFF)`.
+		RegistrarPara(..) => (OFF, OFF),
 		Proxy(..) => (ON, OFF),
 	}
 }
