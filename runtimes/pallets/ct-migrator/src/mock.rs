@@ -143,6 +143,14 @@ impl ReceiveMigratedParas<AccountId> for MockRegistrar {
 	fn receive_next_free_para_id(para_id: u32) {
 		ReceivedNextFreeParaId::set(Some(para_id));
 	}
+
+	fn weight_of_receive_para() -> frame_support::weights::Weight {
+		Default::default()
+	}
+
+	fn weight_of_receive_next_free_para_id() -> frame_support::weights::Weight {
+		Default::default()
+	}
 }
 
 /// Tags for [`TaggedRemark`], one per call set.

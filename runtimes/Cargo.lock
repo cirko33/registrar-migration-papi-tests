@@ -4186,6 +4186,7 @@ dependencies = [
  "pallet-multisig",
  "pallet-proxy",
  "pallet-rc2-migrator",
+ "pallet-registrar-para",
  "pallet-session",
  "pallet-timestamp",
  "pallet-transaction-payment",
@@ -4200,6 +4201,7 @@ dependencies = [
  "polkadot-parachain-primitives",
  "polkadot-runtime-common",
  "polkadot-runtime-constants",
+ "registrar-primitives 0.3.0",
  "scale-info",
  "serde",
  "serde_json",
@@ -11269,7 +11271,7 @@ dependencies = [
  "migrator-types",
  "pallet-balances",
  "parity-scale-codec",
- "registrar-primitives",
+ "registrar-primitives 0.3.0",
  "scale-info",
  "sp-io 49.0.0",
  "sp-runtime 49.0.0",
@@ -12232,6 +12234,37 @@ dependencies = [
  "serde",
  "sp-arithmetic 29.0.0",
  "sp-io 49.0.0",
+ "sp-runtime 49.0.0",
+]
+
+[[package]]
+name = "pallet-registrar-para"
+version = "0.3.0"
+dependencies = [
+ "frame-support",
+ "frame-system",
+ "log",
+ "parity-scale-codec",
+ "polkadot-primitives",
+ "registrar-primitives 0.3.0",
+ "scale-info",
+ "sp-core 43.0.0",
+ "sp-runtime 49.0.0",
+]
+
+[[package]]
+name = "pallet-registrar-relay"
+version = "0.3.0"
+dependencies = [
+ "frame-support",
+ "frame-system",
+ "log",
+ "parity-scale-codec",
+ "polkadot-primitives",
+ "polkadot-runtime-parachains",
+ "registrar-primitives 0.3.0",
+ "scale-info",
+ "sp-core 43.0.0",
  "sp-runtime 49.0.0",
 ]
 
@@ -13871,6 +13904,7 @@ dependencies = [
  "pallet-rc-migrator",
  "pallet-rc2-migrator",
  "pallet-referenda",
+ "pallet-registrar-relay",
  "pallet-scheduler",
  "pallet-session",
  "pallet-session-benchmarking",
@@ -13895,6 +13929,8 @@ dependencies = [
  "polkadot-runtime-common",
  "polkadot-runtime-constants",
  "polkadot-runtime-parachains",
+ "registrar-primitives 0.2.0",
+ "registrar-primitives 0.3.0",
  "scale-info",
  "separator",
  "serde_json",
@@ -13962,7 +13998,7 @@ dependencies = [
  "parity-scale-codec",
  "polkadot-primitives",
  "polkadot-runtime-parachains",
- "registrar-primitives",
+ "registrar-primitives 0.2.0",
  "rustc-hex",
  "scale-info",
  "serde",
@@ -15186,6 +15222,16 @@ name = "registrar-primitives"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5a4d6bb9ffb33c55e45b7816764c7d3a048c40f1cdbe792c871f2280207ec0db"
+dependencies = [
+ "parity-scale-codec",
+ "scale-info",
+ "sp-core 43.0.0",
+ "sp-runtime 49.0.0",
+]
+
+[[package]]
+name = "registrar-primitives"
+version = "0.3.0"
 dependencies = [
  "parity-scale-codec",
  "scale-info",

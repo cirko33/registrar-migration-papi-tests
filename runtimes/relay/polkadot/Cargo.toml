@@ -13,6 +13,9 @@ license.workspace = true
 pallet-rc-migrator = { workspace = true }
 # Behind the `ahm-v2` feature; see `src/ahm_v2.rs`.
 pallet-rc2-migrator = { workspace = true }
+pallet-registrar-relay = { workspace = true }
+registrar-primitives = { workspace = true }
+registrar-primitives-v02 = { workspace = true }
 migrator-types = { workspace = true }
 # End: Asset Hub Migration concerning deps
 
@@ -146,6 +149,9 @@ std = [
 	"migrator-types/std",
 	"pallet-rc-migrator/std",
 	"pallet-rc2-migrator/std",
+	"pallet-registrar-relay/std",
+	"registrar-primitives-v02/std",
+	"registrar-primitives/std",
 
 	"authority-discovery-primitives/std",
 	"babe-primitives/std",

@@ -247,7 +247,12 @@ polkadot-runtime-constants = { path = "relay/polkadot/constants", default-featur
 polkadot-system-emulated-network = { path = "integration-tests/emulated/networks/polkadot-system" }
 primitive-types = { version = "0.13.1", default-features = false }
 frame-metadata-hash-extension = { version = "0.17.0", default-features = false }
-registrar-primitives = { version = "0.2.0", default-features = false }
+# Registrar from polkadot-sdk PR 13919, vendored beside this workspace.
+registrar-primitives = { path = "../vendor/registrar/primitives", default-features = false }
+pallet-registrar-para = { path = "../vendor/registrar/para", default-features = false }
+pallet-registrar-relay = { path = "../vendor/registrar/relay", default-features = false }
+# The release `polkadot-runtime-common` implements; the relay bridges from it to the one above.
+registrar-primitives-v02 = { package = "registrar-primitives", version = "0.2.0", default-features = false }
 remote-externalities = { version = "0.62.0", package = "frame-remote-externalities" }
 runtime-parachains = { version = "30.0.0", default-features = false, package = "polkadot-runtime-parachains" }
 sc-chain-spec = { version = "53.0.0" }
