@@ -1,0 +1,12 @@
+{
+  "version": 0,
+  "descriptorPath": ".papi/descriptors",
+  "entries": {
+    "rc": {
+      "metadata": ".papi/metadata/rc.scale"
+    },
+    "ct": {
+      "metadata": ".papi/metadata/ct.scale"
+    }
+  }
+}
