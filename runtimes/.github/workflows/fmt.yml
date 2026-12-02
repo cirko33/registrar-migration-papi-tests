@@ -1,0 +1,44 @@
+name: "Rustfmt (check)"
+
+on:
+  push:
+    branches: ["main", "*release-*"]
+  pull_request:
+  workflow_dispatch:
+
+# Cancel a currently running workflow from the same PR, branch or tag when a new workflow is
+# triggered (ref https://stackoverflow.com/a/72408109)
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  rustfmt:
+    runs-on: self-hosted
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set rust version via common env file
+        run: cat .github/env >> $GITHUB_ENV
+
+      - name: Install nightly toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          targets: "wasm32v1-none"
+          components: "rustfmt"
+          toolchain: "nightly-${{env.RUST_NIGHTLY_VERSION}}"
+
+      - name: Rustfmt (check)
+        run: cargo +nightly-$RUST_NIGHTLY_VERSION fmt --all -- --check
+
+      - name: Install taplo
+        run: |
+          cargo install taplo-cli --version $TAPLO_VERSION --locked
+
+      - name: Taplo (check)
+        run: taplo format --check --config .config/taplo.toml
