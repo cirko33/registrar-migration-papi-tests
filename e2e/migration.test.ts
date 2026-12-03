@@ -42,6 +42,8 @@ const pre = {
 const depositsNotTaken = new Map<number, number>()
 /** The para the registration flow creates. */
 let newPara = 0
+/** A migrated para the relay runs, for the head and code steps. */
+let live = 0
 
 const total = (b: Balance) => b.free + b.reserved
 const AH_CHECKING = palletAccount("py/xcmch")
@@ -57,6 +59,8 @@ const NEWCOMER = AccountId(0).dec(new Uint8Array(32).fill(0xaa))
 const CODE = new Uint8Array(32).fill(7)
 const GENESIS_HEAD = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])
 const NEXT_HEAD = new Uint8Array([9, 9, 9, 9])
+const SET_HEAD = new Uint8Array([4, 3, 2, 1])
+const NEW_CODE = new Uint8Array(32).fill(8)
 
 const balancesOf = async (api: any, who: string[]): Promise<Balance[]> =>
   (await api.query.System.Account.getValues(who.map((w) => [w]))).map((a: any) => a.data)
@@ -73,6 +77,92 @@ const heldOnCoretime = async (who: string, pallet: string, reason: string): Prom
 const registrationDeposit = async (headLen: number) => {
   const config = await net.coretime.api.query.ParachainSystem.HostConfiguration.getValue()
   return BigInt(headLen + config!.max_code_size) * BYTE_DEPOSIT
+}
+
+/** Add `amount` to what `who` has free on Coretime, leaving the rest of the account as it is. */
+const fundOnCoretime = async (who: string, amount: bigint) => {
+  const account = await net.coretime.api.query.System.Account.getValue(who)
+  const data = Object.fromEntries(
+    Object.entries({ ...account.data, free: account.data.free + amount }).map(([k, v]) => [k, v.toString()]),
+  )
+  await net.coretime.ctx.dev.setStorage({ System: { Account: [[[who], { ...account, data }]] } })
+}
+
+/**
+ * `manager` registers the reserved `id` from Coretime, the code lands on the relay and the verdict
+ * comes back. Returns the registration deposit taken.
+ */
+const registerThroughRelay = async (id: number, manager: string): Promise<bigint> => {
+  const { relay, coretime } = net
+  const held = await heldOnCoretime(manager, "RegistrarPara", "Registration")
+
+  // Coretime takes the registration deposit and asks the relay, which waits for the code.
+  const register = coretime.api.tx.RegistrarPara.register({
+    para_id: id,
+    genesis_head: GENESIS_HEAD,
+    code_len: CODE.length,
+    code_hash: blake2(CODE),
+  })
+  let events = await build(coretime, { transactions: [await signedBy(register, manager)] })
+  expect(failures(events)).toEqual([])
+  expect(ids(events, "RegistrarPara", "RegisterRequested")).toEqual([id])
+  expect((await coretime.api.query.RegistrarPara.Paras.getValue(id))?.state.type).toBe("Pending")
+  const deposit = await registrationDeposit(GENESIS_HEAD.length)
+  expect(await heldOnCoretime(manager, "RegistrarPara", "Registration")).toBe(held + deposit)
+
+  // Trusted code needs no validator vote. Same relay block as the request.
+  const trust = relay.api.tx.Paras.add_trusted_validation_code({ validation_code: CODE })
+  await rootOnRelay(net, await trust.getEncodedData())
+  events = await build(relay)
+  expectRootOk(events)
+  expect(ids(events, "RegistrarRelay", "RegistrationPending")).toEqual([id])
+
+  // Anyone uploads the code, with no signer.
+  const upload = relay.api.tx.RegistrarRelay.apply_authorized_code({ para_id: id, validation_code: CODE })
+  events = await build(relay, { transactions: [generalTx(await upload.getEncodedData())] })
+  expect(failures(events)).toEqual([])
+  expect(ids(events, "RegistrarRelay", "Registered")).toEqual([id])
+  expect((await relay.api.query.Paras.ParaLifecycles.getValue(id))?.type).toBe("Onboarding")
+  expect(await relay.api.query.RegistrarRelay.PendingRegistrations.getValue(id)).toBeUndefined()
+  // The relay's own registrar keeps the manager and no deposit.
+  const onRelay = await relay.api.query.Registrar.Paras.getValue(id)
+  expect(pk(onRelay!.manager)).toBe(pk(manager))
+  expect(onRelay!.deposit).toBe(0n)
+
+  events = await build(coretime)
+  expect(ids(events, "RegistrarPara", "Registered")).toEqual([id])
+  const record = await coretime.api.query.RegistrarPara.Paras.getValue(id)
+  expect(record!.state).toEqual({ type: "Registered", value: { ticket: deposit } })
+  return deposit
+}
+
+/**
+ * Root sends `call` to Coretime's registrar. Returns the events of the Coretime block that ran it,
+ * of the relay block that handled the request and of the Coretime block that took the answer.
+ */
+const rootRequest = async (call: Uint8Array) => {
+  await rootOnCoretime(net, call)
+  expectRootOk(await build(net.relay))
+  const requested = await build(net.coretime)
+  return { requested, relay: await build(net.relay), coretime: await build(net.coretime) }
+}
+
+/**
+ * Migrated paras the relay runs in `lifecycle`, locked and with no code upgrade under way, lowest
+ * id first. Public ones unless `system`.
+ */
+const migratedLive = async (lifecycle: "Parachain" | "Parathread", system = false): Promise<number[]> => {
+  const { relay } = net
+  const keys = pre.paras
+    .filter((p) => p.headLen !== undefined && p.locked === true && p.id < FIRST_PUBLIC_PARA_ID === system)
+    .sort((a, b) => a.id - b.id)
+    .map((p) => [p.id] as [number])
+  const lifecycles = await relay.api.query.Paras.ParaLifecycles.getValues(keys)
+  const upgrading = await relay.api.query.Paras.FutureCodeHash.getValues(keys)
+  const restricted = await relay.api.query.Paras.UpgradeRestrictionSignal.getValues(keys)
+  return keys
+    .map(([id]) => id)
+    .filter((_, i) => lifecycles[i]?.type === lifecycle && !upgrading[i] && !restricted[i])
 }
 
 beforeAll(async () => {
@@ -316,56 +406,105 @@ describe("AHM v2 on a fork of Polkadot", () => {
   })
 
   it("registers a new para from Coretime", async () => {
-    const { relay, coretime } = net
-    const registrar = coretime.api.tx.RegistrarPara
+    const { coretime } = net
     await coretime.ctx.dev.setStorage({
       System: { Account: [[[NEWCOMER], { providers: 1, data: { free: Number(10_000n * UNIT) } }]] },
     })
 
     // The id continues where the relay stopped.
     newPara = await coretime.api.query.RegistrarPara.NextFreeParaId.getValue()
-    let events = await build(coretime, { transactions: [await signedBy(registrar.reserve(), NEWCOMER)] })
+    const reserve = coretime.api.tx.RegistrarPara.reserve()
+    const events = await build(coretime, { transactions: [await signedBy(reserve, NEWCOMER)] })
     expect(failures(events)).toEqual([])
     expect(ids(events, "RegistrarPara", "Reserved")).toEqual([newPara])
     expect(await heldOnCoretime(NEWCOMER, "RegistrarPara", "ParaIdReservation")).toBe(PARA_ID_DEPOSIT)
 
-    // Coretime takes the registration deposit and asks the relay, which waits for the code.
+    const deposit = await registerThroughRelay(newPara, NEWCOMER)
+    const record = await coretime.api.query.RegistrarPara.Paras.getValue(newPara)
+    expect(pk(record!.manager)).toBe(pk(NEWCOMER))
+    expect(record!.reservation).toBe(PARA_ID_DEPOSIT)
+    expect(record!.locked).toBeUndefined()
+    console.log(`para ${newPara} registered from Coretime, ${PARA_ID_DEPOSIT + deposit} planck held`)
+  })
+
+  it("registers a migrated reserved id", async () => {
+    const { relay, coretime } = net
+
+    // Reserved on the relay before the migration and never registered, so `paras` does not know it.
+    const migrated = new Set(pre.paras.map((p) => p.id))
+    const reserved = (await coretime.api.query.RegistrarPara.Paras.getEntries()).filter(
+      (r) => migrated.has(r.keyArgs[0]) && r.keyArgs[0] >= FIRST_PUBLIC_PARA_ID && r.value.state.type === "Reserved",
+    )
+    const lifecycles = await relay.api.query.Paras.ParaLifecycles.getValues(reserved.map((r) => r.keyArgs))
+    const found = reserved.find((_, i) => lifecycles[i] === undefined)
+    expect(found, "no migrated reserved id that the relay's paras pallet does not know").toBeDefined()
+    const id = found!.keyArgs[0]
+    const manager = found!.value.manager
+
+    // The migration took the relay's record with it. One left behind would make the relay answer
+    // `AlreadyRegistered`.
+    expect(await relay.api.query.Registrar.Paras.getValue(id)).toBeUndefined()
+
+    // A registration costs more than what migrated with most managers.
+    await fundOnCoretime(manager, 4_000n * UNIT)
+    const deposit = await registerThroughRelay(id, manager)
+    console.log(`migrated reserved para ${id} registered by its manager, ${deposit} planck held`)
+  })
+
+  it("cancels a registration whose code never arrives", async () => {
+    const { relay, coretime } = net
+    const registrar = coretime.api.tx.RegistrarPara
+    const reservations = await heldOnCoretime(NEWCOMER, "RegistrarPara", "ParaIdReservation")
+    const registrations = await heldOnCoretime(NEWCOMER, "RegistrarPara", "Registration")
+
+    const id = await coretime.api.query.RegistrarPara.NextFreeParaId.getValue()
+    let events = await build(coretime, { transactions: [await signedBy(registrar.reserve(), NEWCOMER)] })
+    expect(ids(events, "RegistrarPara", "Reserved")).toEqual([id])
     const register = registrar.register({
-      para_id: newPara,
+      para_id: id,
       genesis_head: GENESIS_HEAD,
       code_len: CODE.length,
       code_hash: blake2(CODE),
     })
     events = await build(coretime, { transactions: [await signedBy(register, NEWCOMER)] })
-    expect(failures(events)).toEqual([])
-    expect(ids(events, "RegistrarPara", "RegisterRequested")).toEqual([newPara])
-    expect((await coretime.api.query.RegistrarPara.Paras.getValue(newPara))?.state.type).toBe("Pending")
+    expect(ids(events, "RegistrarPara", "RegisterRequested")).toEqual([id])
+    expect(ids(await build(relay), "RegistrarRelay", "RegistrationPending")).toEqual([id])
     const deposit = await registrationDeposit(GENESIS_HEAD.length)
-    expect(await heldOnCoretime(NEWCOMER, "RegistrarPara", "Registration")).toBe(deposit)
+    expect(await heldOnCoretime(NEWCOMER, "RegistrarPara", "Registration")).toBe(registrations + deposit)
 
-    // Trusted code needs no validator vote. Same relay block as the request.
-    const trust = relay.api.tx.Paras.add_trusted_validation_code({ validation_code: CODE })
-    await rootOnRelay(net, await trust.getEncodedData())
-    events = await build(relay)
-    expectRootOk(events)
-    expect(ids(events, "RegistrarRelay", "RegistrationPending")).toEqual([newPara])
+    // Too early: the relay could still answer.
+    const cancel = registrar.cancel_registration({ para_id: id })
+    events = await build(coretime, { transactions: [await signedBy(cancel, NEWCOMER)] })
+    expect(failures(events)).toEqual(["RegistrarPara.CannotCancelYet"])
 
-    // Anyone uploads the code, with no signer.
-    const upload = relay.api.tx.RegistrarRelay.apply_authorized_code({ para_id: newPara, validation_code: CODE })
-    events = await build(relay, { transactions: [generalTx(await upload.getEncodedData())] })
+    // The deadline counts relay blocks, so move Coretime's relay parent past it.
+    const relayParent = await coretime.api.query.ParachainSystem.LastRelayChainBlockNumber.getValue()
+    const deadline = await coretime.api.constants.RegistrarPara.PendingDeadline()
+    events = await build(coretime, {
+      relayParentNumber: relayParent + deadline + 1,
+      transactions: [await signedBy(cancel, NEWCOMER)],
+    })
     expect(failures(events)).toEqual([])
-    expect(ids(events, "RegistrarRelay", "Registered")).toEqual([newPara])
-    expect((await relay.api.query.Paras.ParaLifecycles.getValue(newPara))?.type).toBe("Onboarding")
-    expect(await relay.api.query.RegistrarRelay.PendingRegistrations.getValue(newPara)).toBeUndefined()
+    expect(ids(events, "RegistrarPara", "CancelRequested")).toEqual([id])
+    // The deposit stays until the relay confirms.
+    expect(await heldOnCoretime(NEWCOMER, "RegistrarPara", "Registration")).toBe(registrations + deposit)
+
+    events = await build(relay)
+    expect(ids(events, "RegistrarRelay", "AuthorizationCancelled")).toEqual([id])
+    expect(await relay.api.query.RegistrarRelay.PendingRegistrations.getValue(id)).toBeUndefined()
 
     events = await build(coretime)
-    expect(ids(events, "RegistrarPara", "Registered")).toEqual([newPara])
-    const record = await coretime.api.query.RegistrarPara.Paras.getValue(newPara)
-    expect(pk(record!.manager)).toBe(pk(NEWCOMER))
-    expect(record!.reservation).toBe(PARA_ID_DEPOSIT)
-    expect(record!.state).toEqual({ type: "Registered", value: { ticket: deposit } })
-    expect(record!.locked).toBeUndefined()
-    console.log(`para ${newPara} registered from Coretime, ${PARA_ID_DEPOSIT + deposit} planck held`)
+    expect(ids(events, "RegistrarPara", "RegistrationCancelled")).toEqual([id])
+    expect((await coretime.api.query.RegistrarPara.Paras.getValue(id))?.state.type).toBe("Reserved")
+    expect(await heldOnCoretime(NEWCOMER, "RegistrarPara", "Registration")).toBe(registrations)
+
+    // The id is still reserved. Dropping it never reaches the relay.
+    const drop = registrar.deregister({ para_id: id })
+    events = await build(coretime, { transactions: [await signedBy(drop, NEWCOMER)] })
+    expect(ids(events, "RegistrarPara", "ReservationDropped")).toEqual([id])
+    expect(await coretime.api.query.RegistrarPara.Paras.getValue(id)).toBeUndefined()
+    expect(await heldOnCoretime(NEWCOMER, "RegistrarPara", "ParaIdReservation")).toBe(reservations)
+    console.log(`registration of para ${id} cancelled after the deadline, ${deposit} planck returned`)
   })
 
   it("locks a para on its first head", async () => {
@@ -400,6 +539,67 @@ describe("AHM v2 on a fork of Polkadot", () => {
     }
   })
 
+  it("sets a head from Coretime", async () => {
+    const { relay, coretime } = net
+    // Every public para on Polkadot is a parathread to `paras`, cores or not.
+    ;[live] = await migratedLive("Parathread")
+    expect(live, "no migrated para that the relay runs").toBeDefined()
+
+    // Root asks: both paras are locked by now.
+    for (const id of [newPara, live]) {
+      const setHead = coretime.api.tx.RegistrarPara.set_current_head({ para_id: id, head: SET_HEAD })
+      const events = await rootRequest(await setHead.getEncodedData())
+      expect(ids(events.requested, "RegistrarPara", "HeadUpdateRequested")).toEqual([id])
+      expect(ids(events.relay, "RegistrarRelay", "HeadUpdated")).toEqual([id])
+      expect(await relay.api.query.Paras.Heads.getValue(id)).toEqual(SET_HEAD)
+      expect(ids(events.coretime, "RegistrarPara", "HeadUpdated")).toEqual([id])
+    }
+    console.log(`head set from Coretime for new para ${newPara} and migrated para ${live}`)
+  })
+
+  it("upgrades code from Coretime", async () => {
+    const { relay, coretime } = net
+    const upgrade = (id: number) =>
+      coretime.api.tx.RegistrarPara.schedule_code_upgrade({
+        para_id: id,
+        code_hash: blake2(NEW_CODE),
+        code_len: NEW_CODE.length,
+      }).getEncodedData()
+
+    // The relay refuses a para that is still onboarding.
+    let events = await rootRequest(await upgrade(newPara))
+    expect(ids(events.requested, "RegistrarPara", "CodeUpgradeRequested")).toEqual([newPara])
+    expect(ids(events.relay, "RegistrarRelay", "CodeUpgradeRejected")).toEqual([newPara])
+    expect(
+      pick(events.coretime, "RegistrarPara", "CodeUpgradeFailed").map((e) => [e.para_id, e.reason.type]),
+    ).toEqual([[newPara, "CannotUpgradeCode"]])
+
+    // It authorizes one for a migrated para it runs, and tells Coretime until when.
+    events = await rootRequest(await upgrade(live))
+    expect(ids(events.requested, "RegistrarPara", "CodeUpgradeRequested")).toEqual([live])
+    const [pending] = pick(events.relay, "RegistrarRelay", "CodeUpgradePending")
+    expect(pending?.para_id).toBe(live)
+    expect(
+      pick(events.coretime, "RegistrarPara", "CodeUpgradeAuthorized").map((e) => [e.para_id, e.expire_at]),
+    ).toEqual([[live, pending.expire_at]])
+
+    // Anyone uploads the code, with no signer. It is trusted in the same block, so no validator vote.
+    const trust = relay.api.tx.Paras.add_trusted_validation_code({ validation_code: NEW_CODE })
+    await rootOnRelay(net, await trust.getEncodedData())
+    const upload = relay.api.tx.RegistrarRelay.apply_authorized_code_upgrade({
+      para_id: live,
+      validation_code: NEW_CODE,
+    })
+    const applied = await build(relay, { transactions: [generalTx(await upload.getEncodedData())] })
+    expectRootOk(applied)
+    expect(failures(applied)).toEqual([])
+    expect(ids(applied, "RegistrarRelay", "CodeUpgradeApplied")).toEqual([live])
+    expect(await relay.api.query.Paras.FutureCodeHash.getValue(live)).toBe(blake2(NEW_CODE))
+    expect(await relay.api.query.RegistrarRelay.PendingCodeUpgrades.getValue(live)).toBeUndefined()
+    expect(ids(await build(coretime), "RegistrarPara", "CodeUpgradeScheduled")).toEqual([live])
+    console.log(`code upgrade of migrated para ${live} scheduled on the relay, valid until #${pending.expire_at}`)
+  })
+
   it("lets a migrated manager drop a reservation", async () => {
     const { coretime } = net
 
@@ -431,16 +631,9 @@ describe("AHM v2 on a fork of Polkadot", () => {
     const { relay, coretime } = net
     const deregister = await coretime.api.tx.RegistrarPara.deregister({ para_id: newPara }).getEncodedData()
 
-    /** Root asks Coretime to deregister; returns what the relay and then Coretime said. */
-    const ask = async () => {
-      await rootOnCoretime(net, deregister)
-      expectRootOk(await build(relay))
-      expect(ids(await build(coretime), "RegistrarPara", "DeregisterRequested")).toEqual([newPara])
-      return { relay: await build(relay), coretime: await build(coretime) }
-    }
-
     // The relay refuses while the para is onboarding, and Coretime keeps it.
-    let events = await ask()
+    let events = await rootRequest(deregister)
+    expect(ids(events.requested, "RegistrarPara", "DeregisterRequested")).toEqual([newPara])
     expect(ids(events.relay, "RegistrarRelay", "DeregistrationRejected")).toEqual([newPara])
     expect(ids(events.coretime, "RegistrarPara", "DeregistrationFailed")).toEqual([newPara])
     expect((await coretime.api.query.RegistrarPara.Paras.getValue(newPara))?.state.type).toBe("Registered")
@@ -448,7 +641,8 @@ describe("AHM v2 on a fork of Polkadot", () => {
     // Leaving onboarding takes two session changes, which the fork does not reach. Stand in for them.
     await relay.ctx.dev.setStorage({ Paras: { ParaLifecycles: [[[newPara], "Parathread"]] } })
 
-    events = await ask()
+    events = await rootRequest(deregister)
+    expect(ids(events.requested, "RegistrarPara", "DeregisterRequested")).toEqual([newPara])
     expect(ids(events.relay, "RegistrarRelay", "Deregistered")).toEqual([newPara])
     expect((await relay.api.query.Paras.ParaLifecycles.getValue(newPara))?.type).toBe("OffboardingParathread")
     expect(await relay.api.query.Registrar.Paras.getValue(newPara)).toBeUndefined()
@@ -456,5 +650,46 @@ describe("AHM v2 on a fork of Polkadot", () => {
     expect(await coretime.api.query.RegistrarPara.Paras.getValue(newPara)).toBeUndefined()
     expect(await heldOnCoretime(NEWCOMER, "RegistrarPara", "ParaIdReservation")).toBe(0n)
     expect(await heldOnCoretime(NEWCOMER, "RegistrarPara", "Registration")).toBe(0n)
+  })
+
+  it("deregisters a migrated para through the relay", async () => {
+    const { relay, coretime } = net
+    const deregister = (id: number) => coretime.api.tx.RegistrarPara.deregister({ para_id: id }).getEncodedData()
+
+    // A system parachain stays: the relay only drops parathreads.
+    const [system] = await migratedLive("Parachain", true)
+    expect(system, "no migrated system parachain").toBeDefined()
+    let events = await rootRequest(await deregister(system))
+    expect(ids(events.requested, "RegistrarPara", "DeregisterRequested")).toEqual([system])
+    expect(ids(events.relay, "RegistrarRelay", "DeregistrationRejected")).toEqual([system])
+    expect(
+      pick(events.coretime, "RegistrarPara", "DeregistrationFailed").map((e) => [e.para_id, e.reason.type]),
+    ).toEqual([[system, "NotDeregisterable"]])
+    expect((await coretime.api.query.RegistrarPara.Paras.getValue(system))?.state.type).toBe("Registered")
+
+    // A migrated parathread leaves, though the relay has no record of its own for it.
+    const thread = (await migratedLive("Parathread")).find((id) => id !== live)
+    expect(thread, "no second migrated parathread").toBeDefined()
+    const record = (await coretime.api.query.RegistrarPara.Paras.getValue(thread))!
+    const ticket = record.state.type === "Registered" ? (record.state.value.ticket ?? 0n) : 0n
+    const reservations = await heldOnCoretime(record.manager, "RegistrarPara", "ParaIdReservation")
+    const registrations = await heldOnCoretime(record.manager, "RegistrarPara", "Registration")
+    expect(await relay.api.query.Registrar.Paras.getValue(thread)).toBeUndefined()
+
+    events = await rootRequest(await deregister(thread))
+    expect(ids(events.requested, "RegistrarPara", "DeregisterRequested")).toEqual([thread])
+    expect(ids(events.relay, "RegistrarRelay", "Deregistered")).toEqual([thread])
+    expect(pick(events.relay, "Balances", "Unreserved"), "the relay has no deposit to return").toEqual([])
+    expect((await relay.api.query.Paras.ParaLifecycles.getValue(thread))?.type).toBe("OffboardingParathread")
+    expect(ids(events.coretime, "RegistrarPara", "Deregistered")).toEqual([thread])
+    expect(await coretime.api.query.RegistrarPara.Paras.getValue(thread)).toBeUndefined()
+    expect(await heldOnCoretime(record.manager, "RegistrarPara", "ParaIdReservation")).toBe(
+      reservations - (record.reservation ?? 0n),
+    )
+    expect(await heldOnCoretime(record.manager, "RegistrarPara", "Registration")).toBe(registrations - ticket)
+    console.log(
+      `migrated parathread ${thread} deregistered through the relay, ` +
+        `${(record.reservation ?? 0n) + ticket} planck returned`,
+    )
   })
 })
